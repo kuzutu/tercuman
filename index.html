@@ -51,7 +51,12 @@
     border:1px solid color-mix(in srgb,var(--acc) 40%,transparent);font-size:21px;line-height:1.35;
     border-bottom-left-radius:5px;cursor:pointer}
   .bub.them .src{display:block;font-size:12.5px;color:var(--mute);margin-top:4px}
-  .bub.them.wait{opacity:.55}
+  .bub.them.wait,.bub.me.wait{opacity:.55}
+  .talk .lvl{position:absolute;left:0;bottom:0;height:6px;border-radius:0 0 var(--r) var(--r);background:#fff;opacity:.75;
+    width:calc(var(--lvl,0) * 100%);transition:width .06s linear}
+  .keyin{width:100%;padding:11px 12px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--text);font:inherit;font-size:14px}
+  ol.steps{padding-left:20px;margin:8px 0;font-size:14.5px;line-height:1.6}
+  a.btnlink{display:block;text-align:center;padding:12px;border-radius:12px;background:var(--bg);border:1px solid var(--a);color:var(--a);text-decoration:none;font-weight:600;margin:10px 0}
   .bub.them::after{content:" 🔊";font-size:14px;opacity:.6}
   .bub.them.wait::after{content:""}
 
@@ -145,6 +150,25 @@
 
 <div class="toast" id="toast"></div>
 
+<dialog id="keyDlg">
+  <div class="sheet">
+    <h2>🔑 Bir kerelik kurulum</h2>
+    <p class="note" style="font-size:14px;color:var(--text)">Ses tanıma için ücretsiz <b>Groq</b> anahtarı gerekiyor (kart istemez, günde ~2000 cümle ücretsiz).</p>
+    <ol class="steps">
+      <li>Aşağıdaki düğmeyle Groq'u açın, <b>Google ile giriş</b> yapın.</li>
+      <li><b>Create API Key</b>'e basın, bir ad yazın (ör. tercuman), <b>Submit</b>.</li>
+      <li>Çıkan <b>gsk_…</b> ile başlayan anahtarı kopyalayıp aşağıya yapıştırın.</li>
+    </ol>
+    <a class="btnlink" href="https://console.groq.com/keys" target="_blank" rel="noopener">Groq'u aç → anahtar al</a>
+    <input class="keyin" id="keyIn" placeholder="gsk_… anahtarı buraya yapıştırın" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <p class="note" id="keyMsg"></p>
+  </div>
+  <div class="foot">
+    <button id="keySkip">Anahtarsız dene</button>
+    <button class="pri" id="keySave">Kaydet</button>
+  </div>
+</dialog>
+
 <dialog id="micDlg">
   <div class="sheet">
     <h2>🎤 Mikrofon kapalı</h2>
@@ -160,6 +184,10 @@
 <dialog id="dlg">
   <div class="sheet">
     <h2>Ayarlar</h2>
+    <div class="row"><label>Ses tanıma<small>Whisper: sesi uygulama kaydeder, Groq Whisper yazıya döker (önerilen). Tarayıcı: telefonun kendi tanıması (güvenilmez).</small></label>
+      <div class="seg" id="sttSeg"><button data-v="groq">Whisper</button><button data-v="web">Tarayıcı</button></div></div>
+    <div class="row" style="flex-wrap:wrap"><label style="flex-basis:100%">Groq anahtarı <small id="keyState"></small></label>
+      <input class="keyin" id="keySet" placeholder="gsk_…" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
     <div class="row"><label>Ses motoru<small>Doğal: Google nöral ses (internet gerekir). Cihaz: telefonun kendi sesi.</small></label>
       <div class="seg" id="engSeg"><button data-v="google">Doğal</button><button data-v="device">Cihaz</button></div></div>
     <div class="row"><label>Konuşma hızı <small id="rateLbl"></small></label>
@@ -193,7 +221,7 @@ const L = {
 const CODES = Object.keys(L);
 
 /* ---------- Ayarlar ---------- */
-const DEF = { A:'tr', B:'bg', engine:'google', rate:1, auto:true, face:true, voices:{} };
+const DEF = { A:'tr', B:'bg', stt:'groq', groqKey:'', engine:'google', rate:1, auto:true, face:true, voices:{} };
 let S;
 try { S = Object.assign({}, DEF, JSON.parse(localStorage.getItem('tercuman') || '{}')); } catch { S = { ...DEF }; }
 const save = () => localStorage.setItem('tercuman', JSON.stringify(S));
@@ -399,11 +427,11 @@ function addBubble(side, kind, text, extra) {
 }
 
 /* ---------- Bir ifadeyi işle: çevir + göster + seslendir ---------- */
-async function handleUtterance(side, text) {
+async function handleUtterance(side, text, meB, b) {
   const src = S[side], dstSide = other(side), dst = S[dstSide];
   text = cap(text.trim()); if (!text) return;
-  addBubble(side, 'me', text);
-  const b = addBubble(dstSide, 'them', '…', 'wait');
+  if (meB) { meB.textContent = text; meB.classList.remove('wait'); } else addBubble(side, 'me', text);
+  if (!b) b = addBubble(dstSide, 'them', '…', 'wait');
   try {
     const tr = await translate(text, src, dst);
     b.textContent = tr; b.classList.remove('wait');
@@ -588,15 +616,176 @@ function liveClear() {
   document.querySelectorAll('.live').forEach(e => e.textContent = '');
 }
 
+/* ---------- Ses tanıma B: kendi kaydımız + Groq Whisper (önerilen) ---------- */
+const useGroq = () => S.stt !== 'web' && !!S.groqKey;
+const HALLU = /altyaz[ıi]|abone ol|izledi[ğg]iniz için|thank(s| you) for watching|subscribe|субтитр|абонирайте|благодаря за гледането/i;
+let actx = null, meterSrc = null, meterStream = null, analyser = null;
+function pickMime() {
+  if (!window.MediaRecorder) return null;
+  for (const m of ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/aac', 'audio/ogg;codecs=opus'])
+    if (MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) return m;
+  return '';
+}
+const extFor = m => /mp4|aac|m4a/.test(m) ? 'm4a' : /ogg/.test(m) ? 'ogg' : 'webm';
+
+function uiRec(side, on) {
+  const talk = $('.talk', panels[side]);
+  talk.classList.toggle('rec', on);
+  if (on) talk.innerHTML = micSvg + '<span>' + L[S[side]].listen + '</span><i class="lvl"></i>';
+  panels[other(side)].querySelector('.talk').disabled = on;
+  if (!on) renderPanel(side);
+}
+
+async function recStart(side) {
+  if (session) return;
+  // AudioContext dokunma anında açılmalı (iOS)
+  try { if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)(); actx.resume(); } catch {}
+  audioSessionRec();
+  stopSpeaking(true);
+  const s = { side, src: S[side], dst: S[other(side)], holding: true, done: false, chunks: [], peak: 0, meter: false, t0: 0, mr: null, engine: 'groq' };
+  session = s; uiRec(side, true);
+  dbg('bas ' + side + ' ' + s.src + ' [whisper]');
+  const mic = await getMic(true);
+  if (mic !== 'ok' || !micLive()) {
+    recFinish(s);
+    if (mic === 'prompted') toast('Mikrofon açıldı ✓ Şimdi basılı tutup konuşun', 3000); else showMicHelp();
+    return;
+  }
+  if (!s.holding) { recFinish(s); toast('Düğmeyi basılı tutarak konuşun'); return; }
+  const mime = pickMime();
+  if (mime === null) { recFinish(s); toast('Bu tarayıcı ses kaydı yapamıyor — Chrome/Safari kullanın', 4000); return; }
+  let mr;
+  try { mr = mime ? new MediaRecorder(micStream, { mimeType: mime }) : new MediaRecorder(micStream); }
+  catch (e) { dbg('MediaRecorder: ' + e.message); recFinish(s); toast('Ses kaydı başlatılamadı'); return; }
+  s.mr = mr; s.mime = mr.mimeType || mime || 'audio/webm';
+  mr.ondataavailable = e => { if (e.data && e.data.size) s.chunks.push(e.data); };
+  mr.onstop = () => recDone(s);
+  mr.onerror = e => dbg('kayıt hatası: ' + (e.error ? e.error.name : '?'));
+  mr.start(250); s.t0 = performance.now();
+  dbg('kayıt başladı ' + s.mime);
+  meterStart(s);
+}
+function meterStart(s) {
+  try {
+    if (!actx) return;
+    if (meterStream !== micStream) {
+      try { meterSrc && meterSrc.disconnect(); } catch {}
+      meterSrc = actx.createMediaStreamSource(micStream); meterStream = micStream;
+      analyser = actx.createAnalyser(); analyser.fftSize = 1024; meterSrc.connect(analyser);
+    }
+    const buf = new Float32Array(analyser.fftSize), lvl = $('.talk .lvl', panels[s.side]), own = $('.live.own', panels[s.side]);
+    s.meter = true;
+    const tick = () => {
+      if (s.done || !s.mr || s.mr.state === 'inactive') return;
+      analyser.getFloatTimeDomainData(buf);
+      let sum = 0; for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+      const rms = Math.sqrt(sum / buf.length);
+      if (rms > s.peak) s.peak = rms;
+      if (lvl) lvl.style.setProperty('--lvl', Math.min(1, rms * 8).toFixed(3));
+      own.textContent = '● ' + ((performance.now() - s.t0) / 1000).toFixed(1) + ' sn';
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  } catch (e) { dbg('seviye ölçer: ' + e.message); s.meter = false; }
+}
+function recStop(side) {
+  const s = session; if (!s || s.side !== side || !s.holding) return;
+  s.holding = false; dbg('bırak'); unlock();
+  if (!s.mr) return;                       // mikrofon hâlâ açılıyordu; recStart halleder
+  setTimeout(() => { try { if (s.mr.state !== 'inactive') s.mr.stop(); } catch {} }, 350);  // son heceyi kesme
+  setTimeout(() => { if (!s.done) { dbg('onstop gelmedi'); recDone(s); } }, 3500);
+}
+function recFinish(s) {
+  if (s.done) return; s.done = true;
+  if (session === s) session = null;
+  s.holding = false;
+  uiRec(s.side, false); liveClear();
+}
+async function recDone(s) {
+  if (s.done) return;
+  const dur = (performance.now() - s.t0) / 1000;
+  const blob = new Blob(s.chunks, { type: s.mime });
+  dbg('kayıt bitti ' + dur.toFixed(1) + ' sn, ' + blob.size + ' bayt, seviye ' + s.peak.toFixed(3));
+  recFinish(s);
+  if (dur < 0.6 || blob.size < 1200) { toast('Çok kısa — basılı tutup konuşun, sonra bırakın'); return; }
+  if (s.meter && s.peak < 0.004) { toast('Mikrofon ses almadı — mikrofonu kapatan bir şey var mı?', 4000); return; }
+  const meB = addBubble(s.side, 'me', '…', 'wait');
+  const b = addBubble(other(s.side), 'them', '…', 'wait');
+  let text = '';
+  try { text = await groqSTT(blob, s.mime, s.src); }
+  catch (e) {
+    dbg('groq: ' + e.message);
+    meB.remove(); b.remove(); restoreEmpty();
+    if (e.message === 'anahtar') { toast('Groq anahtarı geçersiz — yeniden girin', 4000); showKeyDlg(); }
+    else if (e.message === 'limit') toast('Groq dakikalık sınırı doldu — birkaç saniye sonra tekrar deneyin', 4000);
+    else toast('Ses yazıya dökülemedi — internet bağlantısını kontrol edin', 4000);
+    return;
+  }
+  dbg('whisper: "' + text.slice(0, 60) + '"');
+  if (!text) { meB.remove(); b.remove(); restoreEmpty(); toast('Konuşma anlaşılamadı — tekrar deneyin'); return; }
+  handleUtterance(s.side, text, meB, b);
+}
+function restoreEmpty() { ['A', 'B'].forEach(renderPanel); }
+async function groqSTT(blob, mime, lang) {
+  const fd = new FormData();
+  fd.append('file', blob, 'ses.' + extFor(mime));
+  fd.append('model', 'whisper-large-v3');
+  fd.append('language', lang);
+  fd.append('response_format', 'verbose_json');
+  fd.append('temperature', '0');
+  const t0 = performance.now();
+  const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: 'Bearer ' + S.groqKey }, body: fd });
+  dbg('groq ' + r.status + ' ' + Math.round(performance.now() - t0) + ' ms');
+  if (r.status === 401 || r.status === 403) throw new Error('anahtar');
+  if (r.status === 429) throw new Error('limit');
+  if (!r.ok) throw new Error(r.status + ' ' + (await r.text()).slice(0, 150));
+  const j = await r.json();
+  let t;
+  if (Array.isArray(j.segments)) t = j.segments.filter(g => !(g.no_speech_prob > 0.6 && g.avg_logprob < -0.7)).map(g => g.text).join(' ');
+  else t = j.text || '';
+  t = t.replace(/\s+/g, ' ').trim();
+  if (t.length < 70 && HALLU.test(t)) t = '';
+  return t;
+}
+
+/* Anahtar penceresi */
+function showKeyDlg() { $('#keyIn').value = S.groqKey || ''; $('#keyMsg').textContent = ''; if (!$('#keyDlg').open) $('#keyDlg').showModal(); }
+async function checkKey(k) {
+  try {
+    const r = await fetch('https://api.groq.com/openai/v1/models', { headers: { Authorization: 'Bearer ' + k } });
+    return r.ok ? 'ok' : (r.status === 401 || r.status === 403) ? 'bad' : 'net';
+  } catch { return 'net'; }
+}
+$('#keySave').onclick = async () => {
+  const k = $('#keyIn').value.trim();
+  if (!/^gsk_/.test(k)) { $('#keyMsg').textContent = '⚠︎ Anahtar "gsk_" ile başlamalı.'; return; }
+  $('#keyMsg').textContent = 'Kontrol ediliyor…';
+  const st = await checkKey(k);
+  if (st === 'bad') { $('#keyMsg').textContent = '⚠︎ Groq bu anahtarı kabul etmedi. Tamamını kopyaladığınızdan emin olun.'; return; }
+  S.groqKey = k; S.stt = 'groq'; save();
+  $('#keyDlg').close(); toast(st === 'ok' ? 'Hazır ✓ Basılı tutup konuşun' : 'Kaydedildi (internet kontrol edilemedi)', 3000);
+};
+$('#keySkip').onclick = () => { S.stt = 'web'; save(); $('#keyDlg').close(); toast("Tarayıcı tanıması kullanılacak — Ayarlar'dan Whisper'a geçebilirsiniz", 4000); };
+
+/* Bas-konuş yönlendirici */
+function pressStart(side) {
+  if (S.stt !== 'web' && !S.groqKey) { showKeyDlg(); return; }
+  if (useGroq()) recStart(side); else startTalk(side);
+}
+function pressEnd(side) {
+  const s = session; if (!s) return;
+  if (s.engine === 'groq') recStop(side); else stopTalk(side);
+}
+
 /* ---------- Olaylar ---------- */
 ['A', 'B'].forEach(side => {
   const p = panels[side], talk = $('.talk', p);
   talk.addEventListener('pointerdown', e => {
     e.preventDefault();
     try { talk.setPointerCapture(e.pointerId); } catch {}
-    startTalk(side);
+    pressStart(side);
   });
-  const up = () => stopTalk(side);
+  const up = () => pressEnd(side);
   talk.addEventListener('pointerup', up);
   talk.addEventListener('pointercancel', up);
   talk.addEventListener('lostpointercapture', up);
@@ -618,11 +807,11 @@ function openKbd(side, toggle) {
 // Masaüstünde boşluk tuşu = alt panel bas-konuş
 let spaceDown = false;
 addEventListener('keydown', e => {
-  if (e.code === 'Space' && !spaceDown && !/INPUT|SELECT/.test(document.activeElement.tagName) && !$('#dlg').open) {
-    e.preventDefault(); spaceDown = true; startTalk('A');
+  if (e.code === 'Space' && !spaceDown && !/INPUT|SELECT/.test(document.activeElement.tagName) && !document.querySelector('dialog[open]')) {
+    e.preventDefault(); spaceDown = true; pressStart('A');
   }
 });
-addEventListener('keyup', e => { if (e.code === 'Space' && spaceDown) { spaceDown = false; stopTalk('A'); } });
+addEventListener('keyup', e => { if (e.code === 'Space' && spaceDown) { spaceDown = false; pressEnd('A'); } });
 
 $('#swap').onclick = () => { [S.A, S.B] = [S.B, S.A]; save(); clearLogs(); renderAll(); };
 $('#faceBtn').onclick = () => { S.face = !S.face; save(); renderAll(); toast(S.face ? 'Yüz yüze mod: üst yarı karşı tarafa dönük' : 'Yüz yüze mod kapalı'); };
@@ -641,6 +830,9 @@ function fillVoiceSelects() {
   });
 }
 function syncDlg() {
+  document.querySelectorAll('#sttSeg button').forEach(b => b.classList.toggle('on', b.dataset.v === S.stt));
+  $('#keySet').value = S.groqKey || '';
+  $('#keyState').textContent = S.groqKey ? 'kayıtlı ✓' : 'yok — Whisper için gerekli';
   document.querySelectorAll('#engSeg button').forEach(b => b.classList.toggle('on', b.dataset.v === S.engine));
   $('#rate').value = S.rate; $('#rateLbl').textContent = '×' + Number(S.rate).toFixed(2);
   $('#auto').checked = S.auto; $('#face').checked = S.face;
@@ -653,6 +845,8 @@ $('#setBtn').onclick = () => {
 };
 $('#close').onclick = () => dlg.close();
 dlg.addEventListener('click', e => { if (e.target === dlg) dlg.close(); });
+document.querySelectorAll('#sttSeg button').forEach(b => b.onclick = () => { S.stt = b.dataset.v; save(); syncDlg(); if (S.stt === 'groq' && !S.groqKey) { dlg.close(); showKeyDlg(); } });
+$('#keySet').onchange = e => { S.groqKey = e.target.value.trim(); save(); syncDlg(); };
 document.querySelectorAll('#engSeg button').forEach(b => b.onclick = () => { S.engine = b.dataset.v; save(); syncDlg(); });
 $('#rate').oninput = e => { S.rate = +e.target.value; save(); $('#rateLbl').textContent = '×' + S.rate.toFixed(2); };
 $('#auto').onchange = e => { S.auto = e.target.checked; save(); renderAll(); };
@@ -678,6 +872,7 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.se
 
 if ('speechSynthesis' in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
 renderAll();
+if (S.stt !== 'web' && !S.groqKey) setTimeout(showKeyDlg, 400);
 })();
 </script>
 </body>

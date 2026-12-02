@@ -1,4 +1,4 @@
-const C = 'tercuman-v4';
+const C = 'tercuman-v5';
 const SHELL = ['./', 'index.html', 'manifest.json', 'icon.svg', 'icon-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(C).then(c => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener('activate', e => {
