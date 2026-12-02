@@ -157,6 +157,7 @@
     <div class="row"><label>Türkçe cihaz sesi</label><select data-voice="tr"></select></div>
     <div class="row"><label>Български глас</label><select data-voice="bg"></select></div>
     <div class="row"><label>English voice</label><select data-voice="en"></select></div>
+    <details class="note"><summary>Tanı kaydı (sorun olursa ekran görüntüsü gönderin)</summary><pre id="dbg" style="white-space:pre-wrap;font-size:11px;max-height:220px;overflow:auto;margin:6px 0 0"></pre></details>
     <p class="note">Mikrofon için sayfa https adresinden açılmalı. Android'de <b>Chrome</b>, iPhone'da <b>Safari</b> kullanın.
       iPhone'da Ayarlar › Genel › Klavye › <b>Dikteyi Etkinleştir</b> açık olmalı. Ana ekrana ekleyince uygulama gibi açılır.</p>
   </div>
@@ -195,6 +196,13 @@ function toast(msg, ms = 2600) {
   const t = $('#toast'); t.textContent = msg; t.classList.add('show');
   clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), ms);
 }
+const DBG = [];
+function dbg(m) { const d = new Date(); DBG.push(d.toTimeString().slice(0, 8) + '.' + String(d.getMilliseconds()).padStart(3, '0') + ' ' + m); if (DBG.length > 80) DBG.shift(); }
+// iOS/Safari: ses oturumunu "çal + kaydet"e sabitle — yoksa bir ses çaldıktan sonra mikrofon sessiz kalıyor
+function audioSessionRec() {
+  try { if (navigator.audioSession && navigator.audioSession.type !== 'play-and-record') { navigator.audioSession.type = 'play-and-record'; dbg('audioSession → play-and-record'); } } catch (e) { dbg('audioSession hata ' + e.message); }
+}
+audioSessionRec();
 const cap = t => t ? t.charAt(0).toLocaleUpperCase() + t.slice(1) : t;
 const joinText = (...p) => p.map(x => (x || '').trim()).filter(Boolean).join(' ');
 
@@ -419,9 +427,9 @@ const fullText = s => joinText(s.prev, s.cur, s.interim);
 
 async function startTalk(side) {
   if (session) return;
-  const firstTime = !unlocked;
+  audioSessionRec();
   const wasPlaying = stopSpeaking(true);
-  unlock();
+  dbg('bas ' + side + ' ' + S[side] + (wasPlaying ? ' (ses kesildi)' : ''));
   if (!SR) { toast('Bu tarayıcı sesle yazmayı desteklemiyor. Android: Chrome, iPhone: Safari. Şimdilik ⌨︎ ile yazabilirsiniz.', 5000); openKbd(side); return; }
   if (location.protocol === 'file:') toast('Mikrofon için sayfayı https adresinden açın', 4000);
   const s = { side, src: S[side], dst: S[other(side)], holding: true, prev: '', cur: '', interim: '', err: null, done: false, rec: null };
@@ -430,15 +438,14 @@ async function startTalk(side) {
   talk.classList.add('rec'); talk.innerHTML = micSvg + '<span>' + L[s.src].listen + '</span>';
   panels[other(side)].querySelector('.talk').disabled = true;
   // Önceki tanıma kapanana kadar bekle; ses çalıyorduysa telefonun ses hattının kayda geçmesine zaman tanı
-  await Promise.race([recEnded, sleep(700)]);
-  if (wasPlaying || firstTime) await sleep(IOS ? 350 : 200);
+  await Promise.race([recEnded, sleep(400)]);
   if (!s.holding || session !== s) { finishTalk(s); return; }
   startRec(s);
 }
 function startRec(s) {
   const r = new SR();
   let endRes; recEnded = new Promise(res => endRes = res);
-  r.lang = L[s.src].rec; r.continuous = !IOS; r.interimResults = true; r.maxAlternatives = 1;
+  r.lang = L[s.src].rec; r.continuous = true; r.interimResults = true; r.maxAlternatives = 1;
   r.onresult = e => {
     const fin = []; let intr = '';
     for (let i = 0; i < e.results.length; i++) {
@@ -446,11 +453,13 @@ function startRec(s) {
       if (res.isFinal) fin.push(t); else intr += t;
     }
     s.cur = dedupe(fin).join(' '); s.interim = intr;
+    dbg('sonuç: ' + (s.cur + ' ~' + intr).slice(-60));
     liveUpdate(s);
   };
-  r.onerror = e => { s.err = e.error; };
+  r.onerror = e => { s.err = e.error; dbg('hata: ' + e.error); };
+  ['start', 'audiostart', 'soundstart', 'speechstart', 'speechend', 'audioend'].forEach(n => r.addEventListener(n, () => dbg(n)));
   r.onend = () => {
-    endRes();
+    endRes(); dbg('end' + (s.holding ? ' (basılı → yeniden başlat)' : ''));
     s.prev = fullText(s); s.cur = ''; s.interim = '';
     if (s.holding && session === s && !FATAL.has(s.err)) {
       s.err = null;
@@ -463,12 +472,14 @@ function startRec(s) {
 }
 function stopTalk(side) {
   const s = session; if (!s || s.side !== side || !s.holding) return;
-  s.holding = false;
+  s.holding = false; dbg('bırak');
+  unlock();
   try { s.rec && s.rec.stop(); } catch {}
   setTimeout(() => finishTalk(s), 2500);   // bazı tarayıcılarda onend gecikir
 }
 function finishTalk(s) {
   if (s.done) return; s.done = true;
+  dbg('bitti: "' + fullText(s).slice(0, 50) + '" err=' + s.err);
   if (session === s) session = null;
   s.holding = false;
   try { s.rec && s.rec.abort(); } catch {}
@@ -571,7 +582,11 @@ function syncDlg() {
   $('#auto').checked = S.auto; $('#face').checked = S.face;
   fillVoiceSelects();
 }
-$('#setBtn').onclick = () => { syncDlg(); dlg.showModal(); };
+$('#setBtn').onclick = () => {
+  syncDlg();
+  $('#dbg').textContent = navigator.userAgent + '\naudioSession: ' + (navigator.audioSession ? navigator.audioSession.type : 'yok') + '\n\n' + DBG.join('\n');
+  dlg.showModal();
+};
 $('#close').onclick = () => dlg.close();
 dlg.addEventListener('click', e => { if (e.target === dlg) dlg.close(); });
 document.querySelectorAll('#engSeg button').forEach(b => b.onclick = () => { S.engine = b.dataset.v; save(); syncDlg(); });
