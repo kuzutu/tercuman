@@ -145,6 +145,18 @@
 
 <div class="toast" id="toast"></div>
 
+<dialog id="micDlg">
+  <div class="sheet">
+    <h2>🎤 Mikrofon kapalı</h2>
+    <p class="note" style="font-size:14px;color:var(--text)">Çeviri için mikrofon izni gerekiyor. Önce aşağıdaki <b>Mikrofonu aç</b> düğmesine basın ve çıkan soruya <b>İzin Ver</b> deyin.</p>
+    <p class="note" id="micHelp"></p>
+  </div>
+  <div class="foot">
+    <button id="micClose">Kapat</button>
+    <button class="pri" id="micOpen">Mikrofonu aç</button>
+  </div>
+</dialog>
+
 <dialog id="dlg">
   <div class="sheet">
     <h2>Ayarlar</h2>
@@ -425,6 +437,48 @@ function dedupe(arr) {   // Android Chrome'da sonuçlar birikerek tekrar gelebil
 }
 const fullText = s => joinText(s.prev, s.cur, s.interim);
 
+/* Mikrofon: iPhone'da akışı açık tutuyoruz (Safari 2. seferde mikrofonu sessizce kapatıyor).
+   Android'de açık tutmuyoruz — Android'in ses tanıması mikrofonu kendisi kullanıyor. */
+let micStream = null;
+const micLive = () => micStream && micStream.getAudioTracks().some(t => t.readyState === 'live');
+function releaseMic() { if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; dbg('mic bırakıldı'); } }
+async function getMic(keep) {
+  if (micLive()) return 'ok';
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return 'ok';
+  const t0 = Date.now();
+  try {
+    const st = await navigator.mediaDevices.getUserMedia({ audio: true });
+    dbg('mic açıldı (' + (Date.now() - t0) + ' ms)');
+    if (keep) {
+      micStream = st;
+      st.getAudioTracks().forEach(t => {
+        t.onended = () => { dbg('mic izi bitti'); if (micStream === st) micStream = null; };
+        t.onmute = () => dbg('mic sessize alındı'); t.onunmute = () => dbg('mic geri açıldı');
+      });
+    } else st.getTracks().forEach(t => t.stop());
+    return Date.now() - t0 > 700 ? 'prompted' : 'ok';   // izin sorulduysa bu basış konuşma için sayılmaz
+  } catch (e) {
+    dbg('getUserMedia: ' + e.name);
+    return e.name === 'NotAllowedError' || e.name === 'SecurityError' ? 'denied' : 'ok';
+  }
+}
+async function micState() {
+  try { const r = await navigator.permissions.query({ name: 'microphone' }); return r.state; } catch { return 'unknown'; }
+}
+function showMicHelp() {
+  $('#micHelp').innerHTML = IOS
+    ? 'Soru çıkmazsa:<br>• Safari adres çubuğunda <b>aA</b> › <b>Web Sitesi Ayarları</b> › <b>Mikrofon</b> › <b>İzin Ver</b><br>• Ayarlar › Uygulamalar › <b>Safari</b> › <b>Mikrofon</b> › <b>İzin Ver</b><br>• Ayarlar › Gizlilik ve Güvenlik › <b>Konuşma Tanıma</b> › Safari açık<br>Sonra sayfayı yenileyin.'
+    : 'Soru çıkmazsa:<br>• Adres çubuğunun solundaki <b>⚙︎ / kilit</b> simgesi › <b>İzinler</b> › <b>Mikrofon</b> › <b>İzin ver</b><br>• Telefon Ayarları › Uygulamalar › <b>Chrome</b> › İzinler › <b>Mikrofon</b> › İzin ver<br>Sonra sayfayı yenileyin.';
+  if (!$('#micDlg').open) $('#micDlg').showModal();
+}
+$('#micClose').onclick = () => $('#micDlg').close();
+$('#micOpen').onclick = async () => {
+  const r = await getMic(IOS);
+  if (r === 'denied') { toast('Tarayıcı izni engelliyor — aşağıdaki adımlarla açın', 4000); return; }
+  $('#micDlg').close(); toast('Mikrofon açık ✓ Şimdi basılı tutup konuşun', 3000);
+};
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') releaseMic(); });
+
 async function startTalk(side) {
   if (session) return;
   audioSessionRec();
@@ -437,7 +491,16 @@ async function startTalk(side) {
   const p = panels[side], talk = $('.talk', p);
   talk.classList.add('rec'); talk.innerHTML = micSvg + '<span>' + L[s.src].listen + '</span>';
   panels[other(side)].querySelector('.talk').disabled = true;
-  // Önceki tanıma kapanana kadar bekle; ses çalıyorduysa telefonun ses hattının kayda geçmesine zaman tanı
+  // Mikrofon izni / iPhone'da kalıcı mikrofon akışı
+  let mic = 'ok';
+  if (IOS) mic = await getMic(true);
+  else if (await micState() === 'denied') mic = 'denied';
+  if (mic !== 'ok') {
+    s.silent = true; finishTalk(s);
+    if (mic === 'denied') showMicHelp(); else toast('Mikrofon açıldı ✓ Şimdi basılı tutup konuşun', 3000);
+    return;
+  }
+  // Önceki tanıma kapanana kadar bekle
   await Promise.race([recEnded, sleep(400)]);
   if (!s.holding || session !== s) { finishTalk(s); return; }
   startRec(s);
@@ -490,7 +553,8 @@ function finishTalk(s) {
   liveClear();
   const text = fullText(s);
   if (!text) {
-    if (s.err === 'not-allowed' || s.err === 'service-not-allowed') toast('Mikrofon izni verilmedi. Tarayıcı ayarlarından izin verin.', 4500);
+    if (s.silent) return;
+    if (s.err === 'not-allowed' || s.err === 'service-not-allowed' || s.err === 'audio-capture') { releaseMic(); showMicHelp(); }
     else if (s.err === 'language-not-supported') toast(L[s.src].chip + ' tanıma bu cihazda desteklenmiyor', 4000);
     else if (s.err === 'network') toast('Ses tanıma için internet gerekli', 3500);
     else toast('Ses algılanamadı — düğmeyi basılı tutup konuşun, sonra bırakın' + (s.err ? ' (kod: ' + s.err + ')' : ''), 3500);
